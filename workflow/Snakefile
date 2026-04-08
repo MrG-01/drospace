@@ -1,0 +1,170 @@
+# ============================================================================
+# DroSpace Snakefile
+# ============================================================================
+# Pipeline: EM Connectome → GAL4 Lines → Cell Types → snRNA-seq Clusters
+#
+# Parallelization strategy:
+#   - Step 0 (sample_tsv) splits the full Schlegel table into N batches
+#   - Step 1 (neuronbridge_lookup) runs one job PER BATCH in parallel
+#   - Step 1b (merge_neuronbridge) concatenates the batch results
+#   - Steps 2–4 run sequentially on the merged output
+#   - Step 0.5 (download_fca) runs in parallel with Steps 0–1
+# ============================================================================
+
+configfile: "config.yaml"
+
+
+TISSUE = config["fca"]["tissue"]
+BATCH_SIZE = config.get("parallelization", {}).get("batch_size", 100)
+
+
+# ── Helper: compute batch IDs from the sampled TSV ──────────────────────────
+# We use a checkpoint so Snakemake re-evaluates the DAG after learning how
+# many batches were created.
+checkpoint sample_tsv:
+    """Read Schlegel 2024 TSV, group by cell_type, extract max flow root_id,
+    and split into batches for parallel NeuronBridge queries."""
+    input:
+        tsv=config["input_data"]["tsv_path"],
+    output:
+        manifest="data/batches/manifest.tsv",
+    params:
+        limit=config["input_data"]["limit"],
+        tsv_path=config["input_data"]["tsv_path"],
+        batch_size=BATCH_SIZE,
+        batch_dir="data/batches",
+    log:
+        "logs/00_sample_tsv.log",
+    script:
+        "../scripts/00_sample_tsv.py"
+
+
+def get_nb_batch_inputs(wildcards):
+    """After the checkpoint, resolve the list of batch files."""
+    import csv
+    manifest = checkpoints.sample_tsv.get(**wildcards).output.manifest
+    with open(manifest) as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        batch_ids = [row["batch_id"] for row in reader]
+    return expand("data/batches/batch_{bid}.tsv", bid=batch_ids)
+
+
+def get_nb_batch_results(wildcards):
+    """After the checkpoint, resolve the list of NB result files."""
+    import csv
+    manifest = checkpoints.sample_tsv.get(**wildcards).output.manifest
+    with open(manifest) as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        batch_ids = [row["batch_id"] for row in reader]
+    return expand("results/01_neuronbridge/batch_{bid}.tsv", bid=batch_ids)
+
+
+# ── Target rule ─────────────────────────────────────────────────────────────
+rule all:
+    """Request every final output."""
+    input:
+        "data/batches/manifest.tsv",
+        "results/01_neuronbridge_matches.tsv",
+        "results/02_vfb_annotations.tsv",
+        "results/03_cluster_mapping.tsv",
+        "results/04_de_results.tsv",
+        "results/04_umap.png",
+        "results/04_dotplot.png",
+
+
+# ── Step 0.5: Download FCA h5ad (runs in parallel with NB lookups) ──────────
+rule download_fca:
+    """Download the Fly Cell Atlas h5ad for the configured tissue."""
+    output:
+        h5ad=f"data/fca_{TISSUE}.h5ad",
+    params:
+        url=config["fca"]["h5ad_url"],
+    log:
+        f"logs/download_fca_{TISSUE}.log",
+    shell:
+        """
+        mkdir -p data
+        wget -q -O {output.h5ad} "{params.url}" 2> {log}
+        """
+
+
+# ── Step 1: NeuronBridge — EM Body ID → GAL4 matches (PARALLEL BATCHES) ────
+rule neuronbridge_batch:
+    """Query NeuronBridge for a single batch of EM body IDs."""
+    input:
+        tsv="data/batches/batch_{batch_id}.tsv",
+    output:
+        tsv="results/01_neuronbridge/batch_{batch_id}.tsv",
+    params:
+        max_matches=config["neuronbridge"]["max_matches"],
+        min_score=config["neuronbridge"]["min_score"],
+    log:
+        "logs/01_neuronbridge/batch_{batch_id}.log",
+    resources:
+        nb_api=1,          # Limit concurrent API connections
+    script:
+        "../scripts/01_neuronbridge.py"
+
+
+# ── Step 1b: Merge NeuronBridge batches ─────────────────────────────────────
+rule merge_neuronbridge:
+    """Concatenate all NeuronBridge batch results into a single TSV."""
+    input:
+        batches=get_nb_batch_results,
+    output:
+        tsv="results/01_neuronbridge_matches.tsv",
+    log:
+        "logs/01_neuronbridge_merge.log",
+    script:
+        "../scripts/01b_merge_batches.py"
+
+
+# ── Step 2: Virtual Fly Brain — GAL4 line → Cell Type + Genes ───────────────
+rule vfb_annotation:
+    """Look up each GAL4 line in VFB to get cell type & enhancer genes."""
+    input:
+        nb_matches="results/01_neuronbridge_matches.tsv",
+    output:
+        tsv="results/02_vfb_annotations.tsv",
+    log:
+        "logs/02_vfb_annotate.log",
+    script:
+        "../scripts/02_vfb_annotate.py"
+
+
+# ── Step 3: FCA Cluster Mapping — Cell Type → snRNA-seq Cluster ID ──────────
+rule fca_cluster_map:
+    """Map VFB cell type annotations to FCA cluster IDs in the h5ad."""
+    input:
+        vfb_annot="results/02_vfb_annotations.tsv",
+        h5ad=f"data/fca_{TISSUE}.h5ad",
+    output:
+        tsv="results/03_cluster_mapping.tsv",
+    params:
+        annotation_col=config["fca"]["annotation_col"],
+    log:
+        "logs/03_fca_map.log",
+    script:
+        "../scripts/03_fca_map.py"
+
+
+# ── Step 4: Subset & Analyze — DE, UMAP, Dot plot ──────────────────────────
+rule subset_and_analyze:
+    """Subset FCA to matched clusters; run DE, UMAP, dot plot."""
+    input:
+        cluster_map="results/03_cluster_mapping.tsv",
+        h5ad=f"data/fca_{TISSUE}.h5ad",
+    output:
+        de_tsv="results/04_de_results.tsv",
+        umap="results/04_umap.png",
+        dotplot="results/04_dotplot.png",
+    params:
+        n_top_genes=config["analysis"]["n_top_genes"],
+        method=config["analysis"]["method"],
+        min_cells=config["analysis"]["min_cells"],
+        point_size=config["analysis"]["umap_point_size"],
+        dpi=config["analysis"]["figure_dpi"],
+    log:
+        "logs/04_analyze.log",
+    script:
+        "../scripts/04_analyze.py"

@@ -1,0 +1,38 @@
+# ============================================================================
+# DroSpace Pipeline Configuration
+# ============================================================================
+# Pipeline: EM Connectome → GAL4 Lines → Cell Types → snRNA-seq Clusters
+# ============================================================================
+
+# -- Input Data (Schlegel 2024) --
+input_data:
+  tsv_path: "Schlegel_2024.tsv"
+  limit: 0          # Number of cell types to process (Set to 0 to run all ~5600 cell types)
+
+# -- NeuronBridge Settings --
+neuronbridge:
+  max_matches: 5      # top-N GAL4 matches to keep per body ID
+  min_score: 0.0      # minimum CDM/PPPM score threshold (0.0 = keep all)
+
+# -- Fly Cell Atlas Data --
+fca:
+  tissue: "head"
+  version: "stringent"
+  platform: "10x"
+  # Head, 10x, Stringent H5AD download
+  h5ad_url: "https://cloud.flycellatlas.org/index.php/s/LAEybPc2HZnpzKs/download"
+  # obs column containing FBbt cell type annotations
+  annotation_col: "annotation"
+
+# -- Parallelization --
+parallelization:
+  batch_size: 100            # Number of cell types per NeuronBridge batch
+  nb_api_jobs: 4             # Max concurrent NeuronBridge API jobs
+
+# -- Downstream Analysis Parameters --
+analysis:
+  n_top_genes: 50            # genes per cluster for rank_genes_groups
+  method: "wilcoxon"         # DE test: wilcoxon | t-test | logreg
+  min_cells: 10              # minimum cells in a cluster to retain
+  umap_point_size: 12        # point size for UMAP scatter
+  figure_dpi: 300            # output figure resolution

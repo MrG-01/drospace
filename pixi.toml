@@ -1,0 +1,29 @@
+[workspace]
+authors = ["Matthew Gruner <mgruner01@unr.edu>"]
+channels = ["conda-forge", "bioconda"]
+name = "drospace"
+platforms = ["osx-64", "linux-64"]
+version = "0.1.0"
+
+[tasks]
+run = "snakemake --cores all --resources nb_api=4 --snakefile workflow/Snakefile"
+dry = "snakemake --cores all --snakefile workflow/Snakefile -n"
+dag = "snakemake --cores all --snakefile workflow/Snakefile --dag | dot -Tpng > dag.png"
+
+[dependencies]
+python = ">=3.11"
+snakemake-minimal = ">=8"
+scanpy = ">=1.10"
+anndata = ">=0.10"
+pandas = ">=2"
+requests = ">=2.31"
+matplotlib-base = ">=3.8"
+seaborn = ">=0.13"
+leidenalg = "*"
+wget = "*"
+pydantic = "<2.10"
+numpy = "<2.0"
+
+[pypi-dependencies]
+neuronbridge-python = ">=3.3"
+vfb-connect = ">=2.3"
